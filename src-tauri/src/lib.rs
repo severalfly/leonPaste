@@ -44,60 +44,114 @@ pub static LAST_OP: AtomicU8 = AtomicU8::new(0);
 /// 显示器变化后的托盘重建防重入。
 static REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn cursor_point() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
+struct WindowGeom {
+    scale: f64,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    work_area: bool,
+}
+
+/// 用 Win32 原生 API 拿鼠标所在显示器的「工作区 + DPI」。
+/// 位置、尺寸、DPI 全部来自同一套物理像素坐标系；Tauri 的
+/// available_monitors() 在「复制 ↔ 扩展」切换后的短时间内可能返回旧的
+/// 位置或缩放，直接用它判断会把面板放到另一块屏上，或按错误比例渲染。
+fn native_cursor_geom() -> Option<WindowGeom> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut p = POINT { x: 0, y: 0 };
-    if unsafe { GetCursorPos(&mut p) } != 0 {
-        Some((p.x, p.y))
+
+    let mut point = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 { return None; }
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_null() { return None; }
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let scale = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0 && dpi_x > 0 {
+        dpi_x as f64 / 96.0
     } else {
-        None
-    }
+        1.0
+    };
+    Some(WindowGeom {
+        scale,
+        left: info.rcWork.left,
+        top: info.rcWork.top,
+        right: info.rcWork.right,
+        bottom: info.rcWork.bottom,
+        work_area: true,
+    })
 }
 
 // 每次唤起都按鼠标所在显示器重新计算窗口：先定逻辑(CSS)尺寸，再乘该屏
-// scale_factor 换算成物理像素。100% / 125% / 150% 缩放、外接屏与笔记本屏
-// 都能得到一致的布局比例，且窗口横向铺满、不会超出屏幕。
+// 真实 DPI 换算成物理像素；优先用工作区，避开任务栏。100% / 125% / 150%
+// 缩放、外接屏与笔记本屏都能得到一致的布局比例，且不会超出屏幕。
 fn fit_window(app: &tauri::AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
-    let monitors = app.available_monitors().unwrap_or_default();
-    let mut picked: Option<(f64, u32, u32, i32, i32)> = None;
-    if let Some((cx, cy)) = cursor_point() {
-        for m in &monitors {
+    let mut from_native = false;
+    let geom = if let Some(g) = native_cursor_geom() {
+        from_native = true;
+        g
+    } else {
+        // 原生 API 失败时的兜底：仍用 Tauri 的显示器信息（整屏范围）。
+        let monitors = app.available_monitors().unwrap_or_default();
+        let mut picked = None;
+        if let Some(m) = w.current_monitor().ok().flatten().or_else(|| app.primary_monitor().ok().flatten()) {
             let p = m.position();
             let s = m.size();
-            if cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32 {
-                picked = Some((m.scale_factor(), s.width, s.height, p.x, p.y));
-                break;
-            }
+            picked = Some(WindowGeom {
+                scale: m.scale_factor(), left: p.x, top: p.y,
+                right: p.x + s.width as i32, bottom: p.y + s.height as i32,
+                work_area: false,
+            });
+        } else if let Some(m) = monitors.first() {
+            let p = m.position();
+            let s = m.size();
+            picked = Some(WindowGeom {
+                scale: m.scale_factor(), left: p.x, top: p.y,
+                right: p.x + s.width as i32, bottom: p.y + s.height as i32,
+                work_area: false,
+            });
         }
-    }
-    if picked.is_none() {
-        if let Some(m) = w.current_monitor().ok().flatten().or_else(|| app.primary_monitor().ok().flatten()) {
-            picked = Some((m.scale_factor(), m.size().width, m.size().height, m.position().x, m.position().y));
-        }
-    }
-    if picked.is_none() {
-        if let Some(m) = monitors.first() {
-            picked = Some((m.scale_factor(), m.size().width, m.size().height, m.position().x, m.position().y));
-        }
-    }
-    let Some((raw_scale, sw, sh, px, py)) = picked else { return };
-    let scale = if raw_scale > 0.5 { raw_scale } else { 1.0 };
+        let Some(g) = picked else { return };
+        g
+    };
 
+    let scale = if geom.scale > 0.5 { geom.scale } else { 1.0 };
+    let sw = (geom.right - geom.left).max(1) as u32;
+    let sh = (geom.bottom - geom.top).max(1) as u32;
     let logical_w = sw as f64 / scale;
     let logical_h = sh as f64 / scale;
-    let width = (logical_w - 28.0).max(680.0);
+    let width = (logical_w - 28.0).clamp(640.0, (logical_w - 16.0).max(640.0));
     let height = (logical_h * 0.46).clamp(320.0, 440.0);
-
     let phys_w = (width * scale).round() as u32;
     let phys_h = (height * scale).round() as u32;
-    let _ = w.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: phys_w, height: phys_h }));
 
-    let x = px + (((sw as i64 - phys_w as i64) / 2).max(0)) as i32;
+    let x = geom.left + (((sw as i64 - phys_w as i64) / 2).max(0)) as i32;
     let gap = (72.0 * scale).round() as i64;
-    let y = py + ((sh as i64 - phys_h as i64 - gap).max(0)) as i32;
+    let y = geom.top + ((sh as i64 - phys_h as i64 - gap).max(0)) as i32;
+
+    // 先移动再改尺寸：WebView2 在 resize 时才按新显示器 DPI 重算，顺序反了
+    // 会在扩展屏切换后出现「窗口按旧屏 DPI 渲染」的偏小/偏大问题。
     let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
+    let _ = w.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: phys_w, height: phys_h }));
+    log_line(app, &format!(
+        "fit: source={} work={} area={}x{}+{}+{} scale={:.2} css={:.0}x{:.0} phys={}x{} pos={},{}",
+        if from_native { "native" } else { "tauri" },
+        geom.work_area, sw, sh, geom.left, geom.top, scale, width, height, phys_w, phys_h, x, y
+    ));
 }
 
 pub fn show_main(app: &tauri::AppHandle) {
@@ -108,6 +162,17 @@ pub fn show_main(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
         let _ = w.emit("window-shown", ());
+        // 显示器刚切完时 Windows / WebView2 的 DPI 可能晚一拍才稳定，
+        // 120ms 后在 UI 线程再校正一次，避免偶尔按旧缩放渲染。
+        let h = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let hh = h.clone();
+            let _ = h.run_on_main_thread(move || {
+                fit_window(&hh);
+                log_line(&hh, "fit: re-applied after show");
+            });
+        });
     }
     log_line(app, "show: done");
 }
